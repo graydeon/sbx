@@ -1,0 +1,16 @@
+#!/bin/sh
+# Destroy expired sbx sandboxes on this node.
+# Only touches VMID 900-989 carrying tag "sbx" and an expired "exp-<epoch>" tag.
+set -u
+now=$(date +%s)
+pvesh get /cluster/resources --type vm --output-format json |
+jq -r --arg n "$(hostname)" '.[] | select(.node == $n and .vmid >= 900 and .vmid <= 989 and (.template // 0) != 1)
+	| (.tags // "" | split(";")) as $t | select($t | index("sbx"))
+	| ($t | map(select(startswith("exp-"))) | .[0] // "" | ltrimstr("exp-")) as $e
+	| select($e != "") | "\(.type) \(.vmid) \($e)"' |
+while read -r kind id exp; do
+	[ "$exp" -lt "$now" ] || continue
+	logger -t sbx-reap "destroying expired $kind $id"
+	if [ "$kind" = lxc ]; then pct stop "$id" >/dev/null 2>&1; pct destroy "$id" --purge 1
+	else qm stop "$id" >/dev/null 2>&1; qm destroy "$id" --purge 1; fi
+done

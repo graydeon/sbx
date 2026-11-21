@@ -1,0 +1,5 @@
+[Unit]
+Description=Destroy expired sbx sandboxes (local libvirt backend)
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sbx reap

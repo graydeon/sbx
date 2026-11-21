@@ -1,0 +1,78 @@
+#!/bin/sh
+# Install the sbx bridge, guard and reaper on a Proxmox VE node. As root on the node:
+#   sh install.sh SUBNET [UPLINK [ID_MIN ID_MAX]]      e.g. sh install.sh 10.10.0 vmbr0 900 989
+# SUBNET: first three octets of an unused /24 for this node's sandboxes (bridge gets .1).
+# UPLINK: bridge or NIC carrying the node's internet route (default vmbr0).
+# ID_MIN ID_MAX: sandbox VMID range, as in the sbx config (default 900 989).
+# Expects sbx.nft and sbx-reap next to this script.
+# Undo: systemctl disable --now sbx-guard sbx-reap.timer (drops both nft tables);
+#       ifdown vmbrsbx; rm /etc/network/interfaces.d/sbx /etc/systemd/system/sbx-* /etc/sbx -r /usr/local/sbin/sbx-reap
+set -eu
+sub=${1:?usage: install.sh SUBNET [UPLINK [ID_MIN ID_MAX]]} up=${2:-vmbr0} lo=${3:-900} hi=${4:-989}
+here=$(dirname "$0")
+echo "$sub" | grep -Eqx '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' || { echo "bad SUBNET $sub (want e.g. 10.10.0)" >&2; exit 1; }
+echo "$up" | grep -Eqx '[A-Za-z0-9_.-]{1,15}' || { echo "bad UPLINK $up" >&2; exit 1; }
+echo "$lo $hi" | grep -Eqx '[0-9]+ [0-9]+' || { echo "bad ID range $lo $hi" >&2; exit 1; }
+command -v jq >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq >/dev/null
+# Proxmox installed on plain Debian does not read interfaces.d by default.
+grep -q '^source.*interfaces.d' /etc/network/interfaces || echo 'source /etc/network/interfaces.d/*' >>/etc/network/interfaces
+
+cat >/etc/network/interfaces.d/sbx <<EOF
+auto vmbrsbx
+iface vmbrsbx inet static
+    address $sub.1/24
+    bridge-ports none
+    bridge-stp off
+    bridge-fd 0
+    post-up sysctl -w net.ipv6.conf.vmbrsbx.disable_ipv6=1
+EOF
+
+install -d /etc/sbx
+sed "s/vmbr0/$up/g" "$here/sbx.nft" >/etc/sbx/sbx.nft && chmod 0644 /etc/sbx/sbx.nft
+sed "s/900/$lo/g; s/989/$hi/g" "$here/sbx-reap" >/usr/local/sbin/sbx-reap && chmod 0755 /usr/local/sbin/sbx-reap
+
+sed "s/vmbr0/$up/g" >/etc/systemd/system/sbx-guard.service <<'EOF'
+[Unit]
+Description=sbx sandbox network guard (internet only)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/sysctl -w net.ipv4.ip_forward=1
+ExecStart=/usr/sbin/nft -f /etc/sbx/sbx.nft
+# Docker hosts have FORWARD policy DROP in iptables; let sbx through it.
+ExecStart=/bin/sh -c 'iptables -nL DOCKER-USER >/dev/null 2>&1 || exit 0; \
+  iptables -C DOCKER-USER -i vmbrsbx -o vmbr0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i vmbrsbx -o vmbr0 -j ACCEPT; \
+  iptables -C DOCKER-USER -o vmbrsbx -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o vmbrsbx -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT'
+ExecStop=/usr/sbin/nft delete table inet sbx_guard
+ExecStop=-/usr/sbin/nft delete table bridge sbx_iso
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >/etc/systemd/system/sbx-reap.service <<'EOF'
+[Unit]
+Description=Destroy expired sbx sandboxes
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sbx-reap
+EOF
+
+cat >/etc/systemd/system/sbx-reap.timer <<'EOF'
+[Unit]
+Description=Reap expired sbx sandboxes every 10 minutes
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+[Install]
+WantedBy=timers.target
+EOF
+
+ifup vmbrsbx
+systemctl daemon-reload
+systemctl enable --now sbx-guard.service sbx-reap.timer
+ip -br addr show vmbrsbx
+nft list table inet sbx_guard >/dev/null && echo "guard loaded"

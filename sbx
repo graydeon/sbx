@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# sbx: throwaway LXC containers and VMs on Proxmox VE (and optionally local libvirt) for AI agents.
+# Sandboxes get internet only: no LAN, no host services. See README.md.
+set -euo pipefail
+
+die() { echo "sbx: $*" >&2; exit 1; }
+HERE=$(dirname "$(readlink -f "$0")")
+CONFIG=${SBX_CONFIG:-$HOME/.config/sbx/config}
+declare -A NODE_SSH NODE_SUBNET NODE_TEMPLATE
+NODES=()
+[ -f "$CONFIG" ] || die "no config at $CONFIG; start from $HERE/config.example"
+# shellcheck source=/dev/null
+. "$CONFIG"
+[ ${#NODES[@]} -gt 0 ] || die "$CONFIG sets no NODES; see $HERE/config.example"
+for n in "${NODES[@]}"; do
+	[ -n "${NODE_SSH[$n]:-}" ] && [ -n "${NODE_SUBNET[$n]:-}" ] && [ -n "${NODE_TEMPLATE[$n]:-}" ] ||
+		die "node $n needs NODE_SSH, NODE_SUBNET and NODE_TEMPLATE in $CONFIG; see $HERE/config.example"
+done
+: "${API_NODE:=${NODES[0]}}" "${DEFAULT_HOST:=${NODES[0]}}" "${ID_MIN:=900}" "${ID_MAX:=989}"
+: "${ROOTFS_STORAGE:=local-zfs}" "${LXC_TMPL_STORAGE:=local}" "${LXC_TMPL_PATTERN:=debian-13-standard_*_amd64.tar.zst}"
+: "${DEF_CPU:=2}" "${DEF_MEM:=2048}" "${DEF_DISK:=16}" "${DEF_TTL:=8}"
+: "${MAX_CPU:=8}" "${MAX_MEM:=16384}" "${MAX_DISK:=64}" "${MAX_TTL:=72}"
+: "${NODE_MAX:=12}" "${RESERVE_MEM:=4096}" "${RESERVE_DISK:=20}" "${DNS:=1.1.1.1 9.9.9.9}"
+: "${LOCAL_NAME:=}" "${LOCAL_SUBNET:=}" "${LOCAL_DIR:=$HOME/sbx-vms}" "${LOCAL_MAX:=4}" "${LOCAL_MAX_MEM:=8192}"
+KEY=${SBX_KEY:-${KEY:-$HOME/.ssh/sbx_ed25519}}
+# Sandbox IP is <subnet>.<id - ID_MIN + 10>; .1 is the bridge gateway.
+[ "$ID_MIN" -ge 100 ] 2>/dev/null && [ "$ID_MAX" -ge "$ID_MIN" ] && [ $((ID_MAX - ID_MIN)) -le 244 ] ||
+	die "ID_MIN..ID_MAX must be integers, ID_MIN >= 100, at most 245 IDs (one /24)"
+[ -z "$LOCAL_NAME" ] || [ -n "$LOCAL_SUBNET" ] || die "LOCAL_NAME is set but LOCAL_SUBNET is not in $CONFIG"
+LOCAL_IMG=$LOCAL_DIR/base/debian-13-generic-amd64.qcow2
+VIRSH=(virsh -q -c qemu:///system)
+SSHO=(-i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+      -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=30)
+
+is_local() { [ -n "$LOCAL_NAME" ] && [ "$1" = "$LOCAL_NAME" ]; }
+subnet() { if is_local "$1"; then echo "$LOCAL_SUBNET"; elif [ -n "$1" ]; then echo "${NODE_SUBNET[$1]:-}"; fi; }
+pve()   { local h=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "${NODE_SSH[$h]}" "$@"; }
+posint() { [[ $2 =~ ^[1-9][0-9]{0,5}$ ]] || die "$1 must be a positive integer"; }
+HOSTS="${NODES[*]}${LOCAL_NAME:+ $LOCAL_NAME}"
+
+usage() { cat <<EOF
+sbx create [--host ${HOSTS// /|}] [--vm] [--cpu N] [--mem MB] [--disk GB] [--ttl HOURS] [--name NAME]
+           Default: LXC on $DEFAULT_HOST, $DEF_CPU cpu, $DEF_MEM MB, $DEF_DISK GB, $DEF_TTL h.${LOCAL_NAME:+ $LOCAL_NAME is VM only.}
+           Prints the sandbox name once SSH answers.
+sbx list                     All sandboxes on all hosts.
+sbx ssh NAME [CMD...]        Shell or one command (root in LXC, user "sbx" with sudo in VMs).
+sbx cp SRC DST               scp; prefix the remote side with NAME: (e.g. sbx cp NAME:/root/out.txt .)
+sbx ip NAME                  Print the sandbox IP and jump host.
+sbx extend NAME HOURS        Push the expiry out to now + HOURS.
+sbx destroy NAME...          Stop and delete.
+sbx reap                     Delete expired local sandboxes (Proxmox nodes reap every 10 min).
+sbx setup-local              Set up the local libvirt backend (experimental).
+Limits: <=$MAX_CPU cpu, <=$MAX_MEM MB, <=$MAX_DISK GB, <=$MAX_TTL h; $NODE_MAX per node${LOCAL_NAME:+, $LOCAL_MAX on $LOCAL_NAME}.
+Config: $CONFIG
+EOF
+}
+
+# ---------- inventory: "name host kind id ip status exp cpu memMB" ----------
+pve_vms() { # guests in the sandbox ID range, cluster-wide; filtered on the node, nothing else leaves it
+	pve "$API_NODE" "set -o pipefail; pvesh get /cluster/resources --type vm --output-format json 2>/dev/null |
+		jq -c '[.[] | select(.vmid >= $ID_MIN and .vmid <= $ID_MAX)]'"
+}
+inv_pve() {
+	local a=() n; for n in "${NODES[@]}"; do a+=(--arg "$n" "${NODE_SUBNET[$n]}"); done
+	pve_vms | jq -r --argjson s "$(jq -cn '$ARGS.named' "${a[@]}")" --argjson off $((ID_MIN - 10)) '.[]
+		| select((.template // 0) != 1)
+		| (.tags // "" | split(";")) as $t | select($t | index("sbx"))
+		| [.name, .node, (if .type == "lxc" then "lxc" else "vm" end), .vmid,
+		   (($s[.node] // "?") + "." + ((.vmid - $off) | tostring)),
+		   .status, ($t | map(select(startswith("exp-"))) | .[0] // "exp-0" | ltrimstr("exp-")),
+		   .maxcpu, (.maxmem / 1048576 | floor)] | @tsv'
+}
+inv_local() {
+	[ -n "$LOCAL_NAME" ] || return 0
+	local d
+	for d in $("${VIRSH[@]}" list --all --name | grep '^sbx-' || true); do
+		local desc id st cpu mem
+		desc=$("${VIRSH[@]}" desc "$d"); id=${desc#*id=}; id=${id%% *}
+		st=$("${VIRSH[@]}" domstate "$d" | head -1 | tr ' ' _)
+		cpu=$("${VIRSH[@]}" dominfo "$d" | awk '/^CPU\(s\)/{print $2}')
+		mem=$("${VIRSH[@]}" dominfo "$d" | awk '/^Max memory/{print int($3/1024)}')
+		printf '%s\t%s\tvm\t%s\t%s.%s\t%s\t%s\t%s\t%s\n' "${d#sbx-}" "$LOCAL_NAME" "$id" "$LOCAL_SUBNET" \
+			$((id - ID_MIN + 10)) "$st" "$(sed -n 's/.*exp=\([0-9]*\).*/\1/p' <<<"$desc")" "$cpu" "$mem"
+	done
+}
+inv() { inv_pve; inv_local; }
+find_sbx() { inv | awk -F'\t' -v n="$1" '$1 == n || $4 == n' | head -1; }
+need() { local r; r=$(find_sbx "$1"); [ -n "$r" ] || die "no sandbox $1"; echo "$r"; }
+
+free_id() {
+	local used; used=$( { pve_vms | jq -r '.[].vmid'; inv_local | cut -f4; } )
+	local i; for i in $(seq "$ID_MIN" "$ID_MAX"); do grep -qx "$i" <<<"$used" || { echo "$i"; return; }; done
+	die "no free sandbox id"
+}
+
+# ---------- ssh plumbing ----------
+user_of() { [ "$1" = lxc ] && echo root || echo sbx; }
+hop_of() { if is_local "$1"; then echo local; else echo "${NODE_SSH[$1]}"; fi; }
+jump_of() { is_local "$1" || echo "-J ${NODE_SSH[$1]}"; }
+ssh_to() { # host kind ip [args...]
+	local h=$1 k=$2 ip=$3; shift 3
+	# shellcheck disable=SC2046
+	ssh "${SSHO[@]}" $(jump_of "$h") "$(user_of "$k")@$ip" "$@"
+}
+wait_ssh() {
+	local i; for i in $(seq 1 60); do ssh_to "$@" true 2>/dev/null && return 0; sleep 3; done
+	die "sandbox did not answer SSH after 3 minutes"
+}
+
+# ---------- create ----------
+create() {
+	local host=$DEFAULT_HOST vm=0 cpu=$DEF_CPU mem=$DEF_MEM disk=$DEF_DISK ttl=$DEF_TTL name=""
+	while [ $# -gt 0 ]; do case $1 in
+		--host) host=$2; shift 2;; --vm) vm=1; shift;; --cpu) cpu=$2; shift 2;; --mem) mem=$2; shift 2;;
+		--disk) disk=$2; shift 2;; --ttl) ttl=$2; shift 2;; --name) name=$2; shift 2;; *) die "bad arg $1";; esac; done
+	local sub; sub=$(subnet "$host"); [ -n "$sub" ] || die "unknown host $host (configured: $HOSTS)"
+	posint --cpu "$cpu"; posint --mem "$mem"; posint --disk "$disk"; posint --ttl "$ttl"
+	[ -z "$name" ] || [[ $name =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "name must be lowercase letters, digits, dashes"
+	[ "$cpu" -le "$MAX_CPU" ] && [ "$mem" -le "$MAX_MEM" ] && [ "$disk" -le "$MAX_DISK" ] && [ "$ttl" -le "$MAX_TTL" ] ||
+		die "over limits (cpu<=$MAX_CPU mem<=$MAX_MEM disk<=$MAX_DISK ttl<=$MAX_TTL)"
+	is_local "$host" && vm=1
+	# Parallel agents: hold a lock from picking the id until the guest exists.
+	mkdir -p "$HOME/.cache"; exec 9>"$HOME/.cache/sbx.lock"; flock -w 600 9 || die "lock timeout"
+	local id; id=$(free_id); name=${name:-sbx-$id}
+	[ -z "$(find_sbx "$name")" ] || die "name $name in use"
+	local exp=$(( $(date +%s) + ttl * 3600 )) ip="$sub.$((id - ID_MIN + 10))" kind=lxc
+	[ "$vm" = 1 ] && kind=vm
+	if is_local "$host"; then create_local "$id" "$name" "$cpu" "$mem" "$disk" "$exp" "$ip"
+	else create_pve "$host" "$kind" "$id" "$name" "$cpu" "$mem" "$disk" "$exp" "$ip" "$sub.1"; fi
+	flock -u 9
+	wait_ssh "$host" "$kind" "$ip"
+	echo "$name"
+}
+
+create_pve() {
+	local h=$1 k=$2 id=$3 name=$4 cpu=$5 mem=$6 disk=$7 exp=$8 ip=$9 gw=${10}
+	local n; n=$(inv_pve | awk -F'\t' -v h="$h" '$2 == h' | wc -l)
+	[ "$n" -lt "$NODE_MAX" ] || die "$h already has $NODE_MAX sandboxes"
+	pve "$h" "awk '/MemAvailable/{exit !(\$2/1024 - $mem > $RESERVE_MEM)}' /proc/meminfo" || die "$h is short on RAM"
+	pve "$h" "pvesm status --storage $ROOTFS_STORAGE | awk 'NR==2{exit !(\$6/1048576 - $disk > $RESERVE_DISK)}'" ||
+		die "$h is short on disk"
+	pve "$h" "install -d /etc/sbx && cat > /etc/sbx/sbx.pub" <"$KEY.pub"
+	local tags="sbx;exp-$exp"
+	if [ "$k" = lxc ]; then
+		pve "$h" "set -e; t=; for v in \$(pveam list $LXC_TMPL_STORAGE | awk 'NR>1{print \$1}'); do
+				case \${v#*/} in $LXC_TMPL_PATTERN) t=\$v;; esac; done
+			[ -n \"\$t\" ] || { echo 'no $LXC_TMPL_PATTERN on $LXC_TMPL_STORAGE; see pveam' >&2; exit 1; }
+			pct create $id \$t --hostname $name --unprivileged 1 --features nesting=1,keyctl=1 \
+			  --cores $cpu --memory $mem --swap 512 --rootfs $ROOTFS_STORAGE:$disk \
+			  --net0 name=eth0,bridge=vmbrsbx,ip=$ip/24,gw=$gw --nameserver '$DNS' \
+			  --ssh-public-keys /etc/sbx/sbx.pub --tags '$tags' --onboot 0 --start 1 >/dev/null"
+	else
+		pve "$h" "set -e; qm clone ${NODE_TEMPLATE[$h]} $id --name $name >/dev/null
+			qm set $id --cores $cpu --memory $mem --ciuser sbx --sshkeys /etc/sbx/sbx.pub \
+			  --ipconfig0 ip=$ip/24,gw=$gw --nameserver '$DNS' --tags '$tags' >/dev/null
+			qm resize $id scsi0 ${disk}G >/dev/null; qm start $id >/dev/null"
+	fi
+}
+
+create_local() {
+	local id=$1 name=$2 cpu=$3 mem=$4 disk=$5 exp=$6 ip=$7
+	[ -f "$LOCAL_IMG" ] || die "$LOCAL_NAME not set up; run: $0 setup-local"
+	local n used; n=$(inv_local | wc -l); used=$(inv_local | awk -F'\t' '{s+=$9} END{print s+0}')
+	[ "$n" -lt "$LOCAL_MAX" ] || die "$LOCAL_NAME already has $LOCAL_MAX sandboxes"
+	[ $((used + mem)) -le "$LOCAL_MAX_MEM" ] || die "$LOCAL_NAME sandbox RAM cap ($LOCAL_MAX_MEM MB) reached"
+	local d="$LOCAL_DIR/$name"; mkdir -p "$d"
+	qemu-img create -q -f qcow2 -F qcow2 -b "$LOCAL_IMG" "$d/disk.qcow2" "${disk}G"
+	cat >"$d/user-data" <<EOF
+#cloud-config
+hostname: $name
+users:
+  - name: sbx
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys: ["$(cat "$KEY.pub")"]
+EOF
+	printf 'instance-id: %s\nlocal-hostname: %s\n' "$name" "$name" >"$d/meta-data"
+	cat >"$d/network-config" <<EOF
+version: 2
+ethernets:
+  id0:
+    match: {name: "e*"}
+    addresses: [$ip/24]
+    routes: [{to: default, via: $LOCAL_SUBNET.1}]
+    nameservers: {addresses: [${DNS// /, }]}
+EOF
+	genisoimage -quiet -o "$d/seed.iso" -V cidata -J -r "$d/user-data" "$d/meta-data" "$d/network-config"
+	virt-install -q --connect qemu:///system --name "sbx-$name" --metadata "description=sbx id=$id exp=$exp" \
+		--memory "$mem" --vcpus "$cpu" --cpu host-passthrough --os-variant debian12 --import \
+		--disk "$d/disk.qcow2,bus=virtio" --disk "$d/seed.iso,device=cdrom" \
+		--network "network=sbx,model=virtio,filterref.filter=sbx-inet-only" \
+		--graphics none --video vga --noautoconsole --noreboot  # no VGA = Debian 13 reset loop on some hosts
+	"${VIRSH[@]}" start "sbx-$name" >/dev/null
+}
+
+destroy_one() {
+	local r; r=$(need "$1"); IFS=$'\t' read -r name host kind id _ <<<"$r"
+	if is_local "$host"; then
+		"${VIRSH[@]}" destroy "sbx-$name" >/dev/null 2>&1 || true
+		"${VIRSH[@]}" undefine "sbx-$name" >/dev/null
+		rm -rf -- "${LOCAL_DIR:?}/$name"
+	else
+		[ "$id" -ge "$ID_MIN" ] && [ "$id" -le "$ID_MAX" ] || die "refusing id $id"
+		if [ "$kind" = lxc ]; then pve "$host" "pct stop $id >/dev/null 2>&1; pct destroy $id --purge 1 >/dev/null"
+		else pve "$host" "qm stop $id >/dev/null 2>&1; qm destroy $id --purge 1 >/dev/null"; fi
+	fi
+	echo "destroyed $name"
+}
+
+reap() {
+	local now; now=$(date +%s)
+	inv_local | awk -F'\t' -v now="$now" '$7 != "" && $7 < now {print $1}' | while read -r n; do destroy_one "$n"; done
+}
+
+setup_local() {
+	[ -n "$LOCAL_NAME" ] || die "set LOCAL_NAME and LOCAL_SUBNET in $CONFIG first"
+	mkdir -p "$LOCAL_DIR/base"; chmod 755 "$LOCAL_DIR" "$LOCAL_DIR/base"
+	if [ ! -f "$LOCAL_IMG" ]; then
+		local u=https://cloud.debian.org/images/cloud/trixie/latest f; f=${LOCAL_IMG##*/}
+		curl -fsSL -o "$LOCAL_IMG.part" "$u/$f"
+		(cd "$LOCAL_DIR/base" && curl -fsSL "$u/SHA512SUMS" | grep " $f\$" | sed "s/$f\$/$f.part/" | sha512sum -c -)
+		mv "$LOCAL_IMG.part" "$LOCAL_IMG"; chmod 644 "$LOCAL_IMG"
+	fi
+	"${VIRSH[@]}" nwfilter-define <(sed "s/@SUBNET@/$LOCAL_SUBNET/g" "$HERE/libvirt/sbx-inet-only.xml") >/dev/null
+	if ! "${VIRSH[@]}" net-info sbx >/dev/null 2>&1; then
+		"${VIRSH[@]}" net-define <(sed "s/@SUBNET@/$LOCAL_SUBNET/g" "$HERE/libvirt/sbx-net.xml") >/dev/null
+		"${VIRSH[@]}" net-autostart sbx >/dev/null
+	fi
+	"${VIRSH[@]}" net-start sbx >/dev/null 2>&1 || true
+	echo "$LOCAL_NAME ready"
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in
+	create) [ "$(inv_local | head -1)" ] && reap >/dev/null; create "$@";;
+	list|ls)
+		printf 'NAME\tHOST\tKIND\tID\tIP\tSTATUS\tEXPIRES\tCPU\tMEM\n'
+		inv | while IFS=$'\t' read -r n h k i ip s e c m; do
+			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$h" "$k" "$i" "$ip" "$s" "$(date -d "@$e" '+%m-%d %H:%M')" "$c" "$m"
+		done;;
+	ssh) [ $# -ge 1 ] || die "sbx ssh NAME [CMD]"; IFS=$'\t' read -r _ h k _ ip _ <<<"$(need "$1")"; shift
+		ssh_to "$h" "$k" "$ip" "$@";;
+	cp) [ $# -eq 2 ] || die "sbx cp SRC DST"; a=() pfx=""
+		for x in "$1" "$2"; do
+			if [[ $x == *:* ]]; then IFS=$'\t' read -r _ h k _ ip _ <<<"$(need "${x%%:*}")"
+				pfx=$(jump_of "$h"); a+=("$(user_of "$k")@$ip:${x#*:}")
+			else a+=("$x"); fi
+		done
+		# shellcheck disable=SC2086
+		scp -r "${SSHO[@]}" $pfx "${a[@]}";;
+	ip) IFS=$'\t' read -r _ h _ _ ip _ <<<"$(need "${1:?NAME}")"; echo "$ip via $(hop_of "$h")";;
+	extend) [ $# -eq 2 ] || die "sbx extend NAME HOURS"; posint HOURS "$2"; [ "$2" -le "$MAX_TTL" ] || die "ttl <= $MAX_TTL"
+		IFS=$'\t' read -r n h k id _ _ old _ <<<"$(need "$1")"; e=$(( $(date +%s) + $2 * 3600 ))
+		if is_local "$h"; then "${VIRSH[@]}" desc "sbx-$n" --config --live "sbx id=$id exp=$e" >/dev/null 2>&1 ||
+			"${VIRSH[@]}" desc "sbx-$n" --config "sbx id=$id exp=$e" >/dev/null
+		else pve "$h" "$( [ "$k" = lxc ] && echo pct || echo qm ) set $id --tags 'sbx;exp-$e'" >/dev/null; fi
+		echo "$n expires $(date -d "@$e" '+%m-%d %H:%M')";;
+	destroy|rm) [ $# -ge 1 ] || die "sbx destroy NAME..."; for n in "$@"; do destroy_one "$n"; done;;
+	reap) reap;;
+	setup-local) setup_local;;
+	help|-h|--help) usage;;
+	*) usage; exit 1;;
+esac

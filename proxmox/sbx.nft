@@ -1,0 +1,44 @@
+# sbx guard: sandboxes on vmbrsbx get internet only.
+# No LAN, no Tailscale, no host services, no other sandboxes. Loaded by sbx-guard.service.
+table inet sbx_guard
+delete table inet sbx_guard
+table bridge sbx_iso
+delete table bridge sbx_iso
+
+# Traffic between two sandboxes is bridged and never reaches the inet hooks below.
+table bridge sbx_iso {
+	chain forward {
+		type filter hook forward priority 0; policy accept;
+		meta ibrname "vmbrsbx" counter drop
+	}
+}
+
+table inet sbx_guard {
+	set private4 {
+		type ipv4_addr
+		flags interval
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+			     169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+	}
+
+	chain input {
+		type filter hook input priority -5; policy accept;
+		iifname "vmbrsbx" ct state established,related accept
+		iifname "vmbrsbx" counter drop
+	}
+
+	chain forward {
+		type filter hook forward priority -5; policy accept;
+		iifname "vmbrsbx" meta nfproto ipv6 counter drop
+		iifname "vmbrsbx" ip daddr @private4 counter drop
+		iifname "vmbrsbx" oifname "vmbr0" accept
+		iifname "vmbrsbx" counter drop
+		oifname "vmbrsbx" ct state established,related accept
+		oifname "vmbrsbx" counter drop
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		iifname "vmbrsbx" oifname "vmbr0" masquerade
+	}
+}

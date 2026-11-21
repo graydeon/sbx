@@ -1,0 +1,6 @@
+<network>
+  <name>sbx</name>
+  <forward mode='nat'/>
+  <bridge name='virbr-sbx' stp='on' delay='0'/>
+  <ip address='@SUBNET@.1' netmask='255.255.255.0'/>
+</network>

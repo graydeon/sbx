@@ -1,0 +1,30 @@
+# sbx config: copy to ~/.config/sbx/config (or point SBX_CONFIG at it) and edit.
+# It is a bash file. Lines marked "default" can be left out.
+
+# Proxmox nodes (required). Several nodes must be one cluster.
+NODES=(pve1)
+NODE_SSH[pve1]=root@pve1        # ssh target, root, key login without prompts
+NODE_SUBNET[pve1]=10.10.0       # this node's sandbox /24, as given to install.sh
+NODE_TEMPLATE[pve1]=990         # VM template ID, as given to make-template.sh
+# NODES=(pve1 pve2); NODE_SSH[pve2]=root@pve2 NODE_SUBNET[pve2]=10.10.1 NODE_TEMPLATE[pve2]=991
+
+# API_NODE=pve1                 # default: first node; answers cluster-wide queries
+# DEFAULT_HOST=pve1             # default: first node
+# ID_MIN=900 ID_MAX=989         # default; sandbox VMIDs, at most 245 of them. Sandbox IP is <subnet>.<id - ID_MIN + 10>
+# ROOTFS_STORAGE=local-zfs      # default; storage for LXC root disks, also checked for free space
+# LXC_TMPL_STORAGE=local LXC_TMPL_PATTERN='debian-13-standard_*_amd64.tar.zst'   # default
+# DEF_CPU=2 DEF_MEM=2048 DEF_DISK=16 DEF_TTL=8     # default per sandbox (MB, GB, hours)
+# MAX_CPU=8 MAX_MEM=16384 MAX_DISK=64 MAX_TTL=72   # default limits per sandbox
+# NODE_MAX=12                   # default; sandboxes per node
+# RESERVE_MEM=4096 RESERVE_DISK=20   # default; create refuses if the node would drop below this (MB, GB)
+# DNS="1.1.1.1 9.9.9.9"         # default; resolvers inside sandboxes (the node's own are blocked)
+# KEY=$HOME/.ssh/sbx_ed25519    # default; or set SBX_KEY
+
+# Local libvirt backend (experimental). Off unless LOCAL_NAME is set.
+# LOCAL_NAME=laptop LOCAL_SUBNET=10.10.9
+# LOCAL_DIR=$HOME/sbx-vms LOCAL_MAX=4 LOCAL_MAX_MEM=8192   # default
+
+# smoke.sh: extra targets that must be unreachable from sandboxes (host:port, or a bare host
+# to try ports 22 53 80 443 445 8006). It always adds the node's gateway, its own address and
+# the sandbox bridge gateway.
+# PROBE_TARGETS="192.168.1.1:80 192.168.1.20"
