@@ -64,3 +64,15 @@ for c in "ssh nope true" "cp nope:/x $tmp/" "ip nope" "extend nope 1" "destroy n
 	[ "$rc" = 1 ] && [ "$got" = "sbx: no sandbox nope" ] || { echo "sbx $c: exit $rc, $got"; exit 1; }
 done
 echo "ok a name that does not exist stops ssh, cp, ip, extend and destroy"
+
+# A wrong storage name must stop make-template.sh before it makes a VM.
+cat >"$tmp/bin/pvesm" <<'EOF'
+#!/bin/sh
+case "$*" in *--storage*) exit 255;; *) echo "local-lvm lvmthin active";; esac
+EOF
+printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/curl"
+printf '#!/bin/sh\necho qm ran\n' >"$tmp/bin/qm"; chmod +x "$tmp"/bin/*
+got=$(PATH="$tmp/bin:$PATH" sh proxmox/make-template.sh 990 nope 2>&1) && rc=0 || rc=$?
+[ "$rc" = 1 ] && [ "$got" = "make-template.sh: no storage nope that holds VM disks; these do:
+local-lvm lvmthin active" ] || { echo "make-template.sh with a wrong storage: exit $rc, $got"; exit 1; }
+echo "ok make-template.sh stops at a wrong storage name"

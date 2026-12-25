@@ -6,6 +6,10 @@
 set -eu
 id=${1:?usage: make-template.sh ID STORAGE} st=${2:?usage: make-template.sh ID STORAGE}
 u=https://cloud.debian.org/images/cloud/trixie/latest f=debian-13-generic-amd64.qcow2 d=/var/lib/vz/template/iso
+# Before anything is made: a wrong name found later leaves a half-built VM that blocks the next run.
+pvesm status --storage "$st" --content images >/dev/null 2>&1 || {
+	echo "make-template.sh: no storage $st that holds VM disks; these do:" >&2
+	pvesm status --content images >&2; exit 1; }
 mkdir -p $d
 if [ ! -f $d/$f ]; then
 	curl -fsSL -o $d/$f.part $u/$f
