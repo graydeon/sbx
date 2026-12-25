@@ -79,7 +79,7 @@ From a clone: `git clone https://github.com/graydeon/sbx && cd sbx && ./install.
 To upgrade, run the installer again; it keeps your config. Going from v0.1.0 to v0.2.0 needs no
 change on the nodes.
 
-Going from v0.2.0 or older to a later version does need step 2 below again on every node, with the
+Going from v0.2.0 or older to v0.2.1 does need step 2 below again on every node, with the
 same arguments as the first time. Until then the node keeps the old firewall, in which a sandbox can
 forge a sibling's or a LAN host's address. The new rules replace the old ones in one step and cover
 sandboxes that are already running, with no restart. Connections stay up.
