@@ -9,6 +9,8 @@
 # LAN, host and sibling target. On Proxmox, one address in each RFC 1918 range is tried too: the
 # guard's private-range drop counter must rise, so no host has to exist there. (Another busy
 # sandbox can raise the same counter; the targets with a control do not have that weakness.)
+# Each sandbox also takes on its sibling's address and the node's LAN address and connects out from
+# them: that must fail, raise the per-port drop counter, and leave the sibling reachable for the node.
 # Targets: the node's default gateway, its own address, the sandbox bridge gateway, the sibling,
 # and PROBE_TARGETS from the config (host:port, or a bare host to try common ports).
 #
@@ -46,6 +48,16 @@ for i in 1 2 3 4 5; do o=$(timeout 60 $s apt-get -qq update 2>&1) && { r=ok; bre
 echo "apt $r: $(echo "$o" | tail -1)"'
 drops() { on "$1" 'nft list table inet sbx_guard' | awk '/counter/{for(i=1;i<NF;i++) if($i=="packets") s+=$(i+1)} END{print s+0}'; }
 private_drops() { on "$1" 'nft list chain inet sbx_guard forward' | awk '/@private4/{for(i=1;i<NF;i++) if($i=="packets") print $(i+1)}'; }
+port_drops() { on "$1" 'nft list chain bridge sbx_iso prerouting' | awk '/counter/{for(i=1;i<NF;i++) if($i=="packets") print $(i+1)}'; }
+# Connect to the internet from an address that is not ours, then from our own again.
+forge() { printf "a='%s' gw='%s'\n" "$1" "$2"; cat <<'EOF'
+s=; [ "$(id -u)" = 0 ] || s=sudo
+d=$(ip -o route get 1.0.0.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+t() { timeout 3 bash -c 'echo >/dev/tcp/1.0.0.1/443' 2>/dev/null && echo open || echo blocked; }
+$s ip addr add "$a/32" dev "$d" && $s ip route add 1.0.0.1/32 via "$gw" dev "$d" src "$a" || echo setup-failed
+r=$(t); $s ip route del 1.0.0.1/32; $s ip addr del "$a/32" dev "$d"; echo "forged $r own $(t)"
+EOF
+}
 guard() { on "$1" 'nft -s list table inet sbx_guard && nft -s list table bridge sbx_iso'; }
 row() { printf '%-24s %-33s %-14s %-16s %s\n' "$@"; }
 
@@ -87,6 +99,13 @@ check() { # name node ip peer-ips...
 		if [ "$out2" = "$a:9 $a:-" ] && [ "${d1:-0}" -gt "${d0:-0}" ]; then row "$n" "${t%=*} ($a)" "drops +$((d1 - d0))" blocked pass
 		else row "$n" "${t%=*} ($a)" "drops ${d0:-?}->${d1:-?}" "${out2:-no answer}" FAIL; fail=1; fi
 	done
+	[ "$ctl" = local ] || for t in "$own" "$@"; do
+		local d0 d1; d0=$(port_drops "$node"); out2=$(sbx ssh "$n" "$(forge "$t" "${ip%.*}.1")" 2>&1); d1=$(port_drops "$node")
+		if [ "$out2" = "forged blocked own open" ] && [ "${d1:-0}" -gt "${d0:-0}" ]; then row "$n" "as $t" "drops +$((d1 - d0))" blocked pass
+		else row "$n" "as $t" "drops ${d0:-?}->${d1:-?}" "$out2" FAIL; fail=1; fi
+		[ "$t" = "$own" ] || on "$ctl" "timeout 5 bash -c 'echo >/dev/tcp/$t/22'" 2>/dev/null ||
+			{ echo "FAIL $n: $t does not answer the node after $n claimed its address"; fail=1; }
+	done
 	local v4=${s[1.1.1.1:443]:-?} v6=${s[2606:4700:4700::1111:443]:-?}
 	[ "${v4##*:}" = 443 ] && row "$n" 1.1.1.1:443 "open" "open" pass || { row "$n" 1.1.1.1:443 - "${v4##*:}" FAIL; fail=1; }
 	local v6c=${c[2606:4700:4700::1111:443]##*:}; [ "$v6c" = - ] && v6c=fail || v6c=open
@@ -108,7 +127,8 @@ ls /etc/pve/firewall/$id.fw 2>/dev/null
 ls /sys/class/net | grep -E "^(veth|tap|fwbr|fwln|fwpr)$id[ip]"
 for s in $(pvesm status 2>/dev/null | awk '$3 == "active" {print $1}'); do
 	pvesm list $s --vmid $id 2>/dev/null | awk -v id="$id" 'NR > 1 && $NF == id && $3 != "backup" {print $1}'; done
-{ nft list ruleset; iptables-save; ebtables-save; } 2>/dev/null | grep -wF -e "$ip" -e "veth${id}i0" -e "tap${id}i0"
+{ nft -t list ruleset;  # -t: not the address sets, which list every possible sandbox
+  iptables-save; ebtables-save; } 2>/dev/null | grep -wF -e "$ip" -e "veth${id}i0" -e "tap${id}i0"
 echo CHECKED
 EOF
 )"; }

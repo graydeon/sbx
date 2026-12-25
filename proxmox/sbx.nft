@@ -1,12 +1,44 @@
 # sbx guard: sandboxes on vmbrsbx get internet only.
 # No LAN, no Tailscale, no host services, no other sandboxes. Loaded by sbx-guard.service.
+# install.sh writes the real file: it sets the uplink and appends the three address sets of
+# sbx_iso (see "install.sh --rules"). Loaded as it is here, the sets are empty and nothing passes.
 table inet sbx_guard
 delete table inet sbx_guard
 table bridge sbx_iso
 delete table bridge sbx_iso
 
-# Traffic between two sandboxes is bridged and never reaches the inet hooks below.
+# Traffic between two sandboxes is bridged and never reaches the inet hooks below. This is also the
+# only place that sees which sandbox a packet came from. Proxmox names a guest's bridge port after
+# its VMID and sbx derives the address from the VMID, so every pair is known in advance and nothing
+# has to change when a sandbox is created or destroyed.
 table bridge sbx_iso {
+	set pairs { type ifname . ipv4_addr; }           # sandbox port . the one address it may use
+	set ports { type ifname; }                       # the same ports alone
+	set others { type ipv4_addr; flags interval; }   # rest of the /24, for guests that are not sandboxes
+
+	# Port to node. Without it a sandbox can send as a LAN host or a sibling, or answer ARP for one.
+	chain prerouting {
+		type filter hook prerouting priority -300; policy accept;
+		meta ibrname != "vmbrsbx" accept
+		iifname . ip saddr @pairs accept
+		iifname . arp saddr ip @pairs accept
+		iifname != @ports ip saddr @others accept
+		iifname != @ports arp saddr ip @others accept
+		counter drop
+	}
+
+	# Node to port. The bridge does not learn MAC addresses (bridge-ageing 0), or a sandbox could take
+	# over a sibling's by sending from it. So it offers each packet to every port; only the
+	# owner's gets it. Not counted: dropping the other copies is normal.
+	chain output {
+		type filter hook output priority 0; policy accept;
+		meta obrname != "vmbrsbx" accept
+		ether type arp accept
+		oifname . ip daddr @pairs accept
+		oifname != @ports ip daddr @others accept
+		drop
+	}
+
 	chain forward {
 		type filter hook forward priority 0; policy accept;
 		meta ibrname "vmbrsbx" counter drop

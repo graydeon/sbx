@@ -27,6 +27,10 @@ each other, because traffic between ports of the sandbox bridge is bridged and n
 through the `inet` hooks. One bridge rule, `bridge sbx_iso`, drops it. `smoke.sh` now fails
 if any peer is reachable.
 
+Not part of that run: the per-sandbox address check added after v0.2.0. It has been tested only in
+a simulated network (`nettest.sh`: network namespaces in place of the containers, VMs, LAN and
+internet), not yet on a Proxmox node. `sbx verify` now checks it on live sandboxes.
+
 Timings on the author's hardware: an LXC is SSH-ready 34.2s after `sbx create`, a VM 48.0s.
 On a fresh nested-KVM test box running Proxmox VE 9.2 on Debian 13, 39.6s and 67.7s, and
 about 3.5 minutes from a blank Proxmox install to the first sandbox.
@@ -63,6 +67,18 @@ From a clone: `git clone https://github.com/graydeon/sbx && cd sbx && ./install.
 
 To upgrade, run the installer again; it keeps your config. Going from v0.1.0 to v0.2.0 needs no
 change on the nodes.
+
+Going from v0.2.0 or older to a later version does need step 2 below again on every node, with the
+same arguments as the first time. Until then the node keeps the old firewall, in which a sandbox can
+forge a sibling's or a LAN host's address. The new rules replace the old ones in one step and cover
+sandboxes that are already running, with no restart. Connections stay up.
+
+- Give `install.sh` the same `ID_MIN ID_MAX` as in the sbx config. A sandbox whose VMID and address
+  do not match the node's range gets no network.
+- Another guest that you attached to `vmbrsbx` yourself keeps working if its address is in the /24,
+  outside the sandbox addresses (`.2` to `.9`, and above `.99` with the default range) and set by hand.
+- Connections that were forged before the upgrade are still tracked by the node until they time out.
+  To drop them, restart the node, or run `conntrack -F` (the node may lose NATed connections).
 
 1. Make the sandbox key on the machine running sbx. It only opens sandboxes.
    `ssh-keygen -t ed25519 -N '' -f ~/.ssh/sbx_ed25519`
@@ -112,7 +128,7 @@ with `-i ~/.ssh/sbx_ed25519`.
 ## Threat model
 
 The sandbox is assumed hostile: its user has root inside and runs anything. sbx protects your
-network and the node from it at the IP level. It does not protect the internet from it, or
+network, the node and the other sandboxes from it at the IP level. It does not protect the internet from it, or
 anything you put inside it.
 
 Isolated, by nft tables `inet sbx_guard` and `bridge sbx_iso` on the node, for everything on
@@ -130,6 +146,12 @@ bridge `vmbrsbx`:
 
 New connections into a sandbox are dropped unless the node itself opens them.
 
+A sandbox can only use its own address. Its bridge port is named after its VMID and its address
+follows from the VMID, so the rules hold every pair of the two. Anything else a port sends is
+dropped, ARP included: a sandbox cannot pose as a sibling, a LAN host or the node, and cannot open a
+path to one through a server outside. It also gets only packets for its own address. The bridge
+learns no MAC addresses, so sending from a sibling's MAC does not redirect that sibling's traffic.
+
 The ranges are the complete generic private and special-purpose blocks, the same for everyone.
 They do not describe the author's LAN or yours, so there is nothing to edit for your
 addressing. The subnets in the examples (`10.10.0`) are placeholders.
@@ -143,7 +165,8 @@ Not isolated:
 - Your own public IP and its port forwards are reachable like any internet host.
 - A LAN on addresses outside the table (public ranges, 198.18.0.0/15 and so on) is not covered.
 - The guard fails open. If its tables are removed (`systemctl stop sbx-guard`, a ruleset
-  flush), running sandboxes lose the protection, and `sbx create` does not check for it.
+  flush), running sandboxes lose the protection, and `sbx create` does not check for it. The
+  bridge then also hands every sandbox the packets meant for its siblings.
   `sbx verify` does.
 - CPU, memory and disk are capped per sandbox. Bandwidth and disk I/O are not.
 - SSH host keys are not checked (the sandboxes are new every time), so the path between the
@@ -162,7 +185,8 @@ sandboxes every 10 minutes. It and sbx only ever touch VMIDs in the configured r
 `sbx extend` pushes the expiry out. So a sandbox can outlive its expiry by about 11 minutes, or
 longer while the node is down.
 
-There are no firewall rules per sandbox: the guard covers the whole bridge. Deleting a sandbox
+The firewall does not change when a sandbox comes or goes: the guard covers the whole bridge and
+lists the port and address of every VMID in the range from the start. Deleting a sandbox
 removes its config, disks, network interface and any `/etc/pve/firewall/<id>.fw`; the guard
 stays as it is. The local libvirt backend does bind its filter per VM, and libvirt drops that
 binding with the VM.
@@ -178,6 +202,8 @@ all of this holds:
   it either, the result is `UNPROVEN`, not a pass, and each sandbox needs at least one proven LAN
   target, host target and sibling.
 - Packets to an address in each RFC 1918 range raise the guard's private-range drop counter.
+- Connecting out from the sibling's address or the node's LAN address fails and raises the per-port
+  drop counter, and the sibling still answers the node.
 - IPv6 does not work (`UNPROVEN` if the node has none).
 - An expired LXC is deleted by the timer, unaided, while its unexpired sibling keeps running. The
   VM is then expired and the reaper started by hand. The reaper's log must name each one.
@@ -189,8 +215,9 @@ instead. It only creates and deletes its own sandboxes, but the reaper it starts
 any other sandbox that has already expired, as the timer would.
 
 `check.sh` runs the static checks that CI runs: shellcheck, the libvirt templates against
-libvirt's own schemas, and `nft -c` on the guard. CI has no Proxmox node, so a green CI says
-nothing about isolation.
+libvirt's own schemas, `nft -c` on the guard, and that `sbx ssh` passes on its input.
+`sudo ./nettest.sh` attacks the guard in a simulated network; each attack must first work with the
+per-port rules emptied. CI runs both, but has no Proxmox node, so a green CI does not prove isolation on yours.
 
 ## Rules for agents
 
@@ -209,7 +236,8 @@ nothing about isolation.
 ## Local libvirt backend (experimental)
 
 Tested on one machine only. Runs VM sandboxes on the machine running sbx, behind a libvirt
-NAT network `sbx` and nwfilter `sbx-inet-only` with the same block list.
+NAT network `sbx` and nwfilter `sbx-inet-only` with the same block list. It does not have the
+per-sandbox address check of the Proxmox guard.
 
 1. Needs libvirt (`qemu:///system` access), `virt-install`, `qemu-img`, `genisoimage`, `curl`.
 2. Set `LOCAL_NAME` and an unused `LOCAL_SUBNET` in the config, then `sbx setup-local`.
@@ -225,7 +253,8 @@ VMs get one even though they are headless.
 - `proxmox/`: node install (`install.sh`, `sbx.nft`, `sbx-reap`, `make-template.sh`).
   `install.sh` lists the undo steps.
 - `libvirt/`: the experimental local backend.
-- `smoke.sh`: end-to-end isolation and expiry check. `check.sh`: static checks.
+- `smoke.sh`: end-to-end isolation and expiry check. `nettest.sh`: firewall test in a simulated
+  network. `check.sh`: static checks.
 
 Also by me: [homenet](https://github.com/graydeon/homenet) · [dibs](https://github.com/graydeon/dibs) · [Mousa](https://github.com/graydeon/mousa)
 

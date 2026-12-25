@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Static checks; CI runs the same script. Needs shellcheck, xmllint, nft and the libvirt schemas
 # (Debian/Ubuntu: shellcheck libxml2-utils nftables libvirt0). Touches no live firewall.
-# Isolation itself needs a Proxmox node: see smoke.sh.
+# The firewall is tested by nettest.sh, isolation on a real Proxmox node by smoke.sh.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 schemas=${LIBVIRT_SCHEMAS:-/usr/share/libvirt/schemas}
 
-shellcheck sbx smoke.sh check.sh install.sh proxmox/install.sh proxmox/make-template.sh proxmox/sbx-reap
+shellcheck sbx smoke.sh check.sh nettest.sh install.sh proxmox/install.sh proxmox/make-template.sh proxmox/sbx-reap
 echo "ok shellcheck"
 
 for f in sbx-inet-only:nwfilter sbx-net:network; do
@@ -19,6 +19,8 @@ done
 # -c checks without loading, but still needs net admin: use a throwaway network namespace.
 nft=(nft); [ "$(id -u)" = 0 ] || nft=(unshare -rn nft)
 "${nft[@]}" -c -f proxmox/sbx.nft
+sh proxmox/install.sh --rules 10.10.0 vmbr0 >"$tmp/rules"
+"${nft[@]}" -c -f "$tmp/rules"
 echo "ok proxmox/sbx.nft"
 
 grep -oE '([0-9]+\.){3}[0-9]+/[0-9]+' proxmox/sbx.nft | sort -u >"$tmp/nft"
