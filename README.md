@@ -61,6 +61,9 @@ curl -fsSL https://raw.githubusercontent.com/graydeon/sbx/main/install.sh | bash
 Or read it first: `curl -fsSLO https://raw.githubusercontent.com/graydeon/sbx/main/install.sh`, look at it, then `bash install.sh`.
 From a clone: `git clone https://github.com/graydeon/sbx && cd sbx && ./install.sh`, or put it on PATH by hand with `ln -s "$PWD/sbx" ~/.local/bin/sbx`. The steps below say `proxmox/`; with the installer that tree is at `~/.local/share/sbx/proxmox/`.
 
+To upgrade, run the installer again; it keeps your config. Going from v0.1.0 to v0.2.0 needs no
+change on the nodes.
+
 1. Make the sandbox key on the machine running sbx. It only opens sandboxes.
    `ssh-keygen -t ed25519 -N '' -f ~/.ssh/sbx_ed25519`
 2. On each node, install the bridge, guard and reaper. Give each node its own unused /24
@@ -77,7 +80,7 @@ From a clone: `git clone https://github.com/graydeon/sbx && cd sbx && ./install.
    set the nodes, their ssh targets, subnets and template IDs. If your storage is not
    `local-zfs`, set `ROOTFS_STORAGE`. On a small host, lower `RESERVE_MEM` and `RESERVE_DISK`.
    sbx can run on the node itself with `NODE_SSH[pve1]=root@localhost`.
-6. Run `./smoke.sh` (with the installer: `~/.local/share/sbx/smoke.sh`). It proves the setup on
+6. Run `sbx verify`. It proves the setup on
    live sandboxes, prints a table and cleans up; see [Verify](#verify). Add your own LAN hosts to
    `PROBE_TARGETS` in the config so it tests them too.
 

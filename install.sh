@@ -3,7 +3,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/graydeon/sbx/main/install.sh | bash
 set -euo pipefail
 
-VERSION=${VERSION:-v0.1.0}
+VERSION=${VERSION:-v0.2.0}
 BASE=${BASE:-https://raw.githubusercontent.com/graydeon/sbx/$VERSION}
 DEST=$HOME/.local/share/sbx
 
@@ -54,4 +54,6 @@ next, on each Proxmox node (see README for the full setup):
   ssh root@pve1 mkdir -p /root/sbx
   scp $DEST/proxmox/* root@pve1:/root/sbx/
   ssh root@pve1 sh /root/sbx/install.sh <your subnet /24 prefix, e.g. 10.10.0> <uplink, e.g. vmbr0>
+once the nodes and config are set up, prove the isolation on live sandboxes:
+  sbx verify
 EOF
