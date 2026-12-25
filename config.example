@@ -24,7 +24,8 @@ NODE_TEMPLATE[pve1]=990         # VM template ID, as given to make-template.sh
 # LOCAL_NAME=laptop LOCAL_SUBNET=10.10.9
 # LOCAL_DIR=$HOME/sbx-vms LOCAL_MAX=4 LOCAL_MAX_MEM=8192   # default
 
-# smoke.sh: extra targets that must be unreachable from sandboxes (host:port, or a bare host
+# sbx verify (smoke.sh): extra targets that must be unreachable from sandboxes (host:port, or a bare host
 # to try ports 22 53 80 443 445 8006). It always adds the node's gateway, its own address and
-# the sandbox bridge gateway.
+# the sandbox bridge gateway and the sibling sandbox. Each sandbox needs one LAN target the node can
+# reach; if your gateway has none of those ports open, set one here. Example addresses:
 # PROBE_TARGETS="192.168.1.1:80 192.168.1.20"

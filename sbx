@@ -49,6 +49,7 @@ sbx ip NAME                  Print the sandbox IP and jump host.
 sbx extend NAME HOURS        Push the expiry out to now + HOURS.
 sbx destroy NAME...          Stop and delete.
 sbx reap                     Delete expired local sandboxes (Proxmox nodes reap every 10 min).
+sbx verify [--fast]          Prove isolation and expiry on live throwaway sandboxes (--fast skips the timer wait).
 sbx setup-local              Set up the local libvirt backend (experimental).
 Limits: <=$MAX_CPU cpu, <=$MAX_MEM MB, <=$MAX_DISK GB, <=$MAX_TTL h; $NODE_MAX per node${LOCAL_NAME:+, $LOCAL_MAX on $LOCAL_NAME}.
 Config: $CONFIG
@@ -250,13 +251,14 @@ case $cmd in
 		scp -r "${SSHO[@]}" $pfx "${a[@]}";;
 	ip) IFS=$'\t' read -r _ h _ _ ip _ <<<"$(need "${1:?NAME}")"; echo "$ip via $(hop_of "$h")";;
 	extend) [ $# -eq 2 ] || die "sbx extend NAME HOURS"; posint HOURS "$2"; [ "$2" -le "$MAX_TTL" ] || die "ttl <= $MAX_TTL"
-		IFS=$'\t' read -r n h k id _ _ old _ <<<"$(need "$1")"; e=$(( $(date +%s) + $2 * 3600 ))
+		IFS=$'\t' read -r n h k id _ <<<"$(need "$1")"; e=$(( $(date +%s) + $2 * 3600 ))
 		if is_local "$h"; then "${VIRSH[@]}" desc "sbx-$n" --config --live "sbx id=$id exp=$e" >/dev/null 2>&1 ||
 			"${VIRSH[@]}" desc "sbx-$n" --config "sbx id=$id exp=$e" >/dev/null
 		else pve "$h" "$( [ "$k" = lxc ] && echo pct || echo qm ) set $id --tags 'sbx;exp-$e'" >/dev/null; fi
 		echo "$n expires $(date -d "@$e" '+%m-%d %H:%M')";;
 	destroy|rm) [ $# -ge 1 ] || die "sbx destroy NAME..."; for n in "$@"; do destroy_one "$n"; done;;
 	reap) reap;;
+	verify) exec "$HERE/smoke.sh" "$@";;
 	setup-local) setup_local;;
 	help|-h|--help) usage;;
 	*) usage; exit 1;;

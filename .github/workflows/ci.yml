@@ -1,0 +1,13 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends shellcheck libxml2-utils nftables libvirt0
+      - run: sudo ./check.sh

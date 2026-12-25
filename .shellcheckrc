@@ -1,0 +1,4 @@
+# Code sent over ssh expands on this side on purpose.
+disable=SC2029
+# "test && row || { row; fail=1; }": row is a printf and does not fail.
+disable=SC2015

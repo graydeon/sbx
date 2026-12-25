@@ -44,6 +44,7 @@ fi
 case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
     *) echo "note: ~/.local/bin is not on PATH; add this line to ~/.profile:"
+       # shellcheck disable=SC2016 # printed as is
        echo '  export PATH="$HOME/.local/bin:$PATH"' ;;
 esac
 
