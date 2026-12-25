@@ -139,9 +139,10 @@ create_pve() {
 	local h=$1 k=$2 id=$3 name=$4 cpu=$5 mem=$6 disk=$7 exp=$8 ip=$9 gw=${10}
 	local n; n=$(inv_pve | awk -F'\t' -v h="$h" '$2 == h' | wc -l)
 	[ "$n" -lt "$NODE_MAX" ] || die "$h already has $NODE_MAX sandboxes"
-	pve "$h" "awk '/MemAvailable/{exit !(\$2/1024 - $mem > $RESERVE_MEM)}' /proc/meminfo" || die "$h is short on RAM"
+	pve "$h" "awk '/MemAvailable/{exit !(\$2/1024 - $mem > $RESERVE_MEM)}' /proc/meminfo" ||
+		die "$h is short on RAM: $mem MB for the sandbox plus RESERVE_MEM=$RESERVE_MEM MB must be free; see $CONFIG"
 	pve "$h" "pvesm status --storage $ROOTFS_STORAGE | awk 'NR==2{exit !(\$6/1048576 - $disk > $RESERVE_DISK)}'" ||
-		die "$h is short on disk"
+		die "$h is short on disk: $disk GB for the sandbox plus RESERVE_DISK=$RESERVE_DISK GB must be free on $ROOTFS_STORAGE; see $CONFIG"
 	pve_in "$h" "install -d /etc/sbx && cat > /etc/sbx/sbx.pub" <"$KEY.pub"
 	local tags="sbx;exp-$exp"
 	if [ "$k" = lxc ]; then
