@@ -27,9 +27,20 @@ each other, because traffic between ports of the sandbox bridge is bridged and n
 through the `inet` hooks. One bridge rule, `bridge sbx_iso`, drops it. `smoke.sh` now fails
 if any peer is reachable.
 
-Not part of that run: the per-sandbox address check added after v0.2.0. It has been tested only in
-a simulated network (`nettest.sh`: network namespaces in place of the containers, VMs, LAN and
-internet), not yet on a Proxmox node. `sbx verify` now checks it on live sandboxes.
+That run predates the per-sandbox address check added after v0.2.0. The check was tested on 2026-12-25
+on one throwaway Proxmox VE 9.3 node, itself a VM (nested KVM, directory storage):
+
+- With the v0.2.0 node files, an LXC could send as a LAN host, as its sibling and into the node's own
+  LAN connection, and could take over its sibling's address. After the upgrade all of that failed,
+  from an LXC and from a VM.
+- The upgrade ran with 2 LXCs, a VM and a guest that is not a sandbox attached. All kept their
+  network, and connections opened before it stayed up. Everything came back after a node reboot.
+- A full `sbx verify` passed with one LXC and one VM. An earlier run failed one check:
+  `apt-get update` in the VM, while its first-boot upgrade still held the apt lock.
+- Not tested with the new check: a cluster, a node that also runs Docker, the Proxmox firewall
+  turned on.
+
+`nettest.sh` repeats the attacks in a simulated network, and CI runs it.
 
 Timings on the author's hardware: an LXC is SSH-ready 34.2s after `sbx create`, a VM 48.0s.
 On a fresh nested-KVM test box running Proxmox VE 9.2 on Debian 13, 39.6s and 67.7s, and
