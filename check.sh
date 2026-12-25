@@ -26,3 +26,29 @@ sed -n "s/.*dstipaddr='\([0-9.]*\)' dstipmask='\([0-9]*\)'.*/\1\/\2/p" libvirt/s
 [ -s "$tmp/nft" ] || { echo "no ranges found in proxmox/sbx.nft"; exit 1; }
 diff "$tmp/nft" "$tmp/xml"
 echo "ok both firewall templates block the same ranges"
+
+# What is piped into sbx ssh must reach the sandbox, and create must still send the public key.
+# The stub ssh reads its input to the end, as the real one may.
+mkdir "$tmp/bin"
+cat >"$tmp/bin/ssh" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+	*"wc -c") exec wc -c;;
+	*"cat > /etc/sbx/sbx.pub") exec cat >"$tmp/key.got";;
+	*pvesh*) cat >/dev/null; [ ! -e "$tmp/none" ] || { echo '[]'; exit; }
+		echo '[{"vmid":900,"name":"a","node":"pve1","type":"lxc","status":"running","tags":"sbx;exp-1999999999","maxcpu":1,"maxmem":1}]';;
+	*) cat >/dev/null;;
+esac
+EOF
+chmod +x "$tmp/bin/ssh"; echo "ssh-ed25519 test" >"$tmp/key.pub"
+cat >"$tmp/config" <<EOF
+NODES=(pve1); NODE_SSH[pve1]=root@pve1; NODE_SUBNET[pve1]=10.10.0; NODE_TEMPLATE[pve1]=990; KEY=$tmp/key
+EOF
+run() { PATH="$tmp/bin:$PATH" HOME="$tmp" SBX_CONFIG="$tmp/config" ./sbx "$@"; }
+got=$(head -c 3000000 /dev/zero | run ssh a wc -c)
+[ "$got" = 3000000 ] || { echo "sbx ssh: 3000000 bytes piped in, $got arrived"; exit 1; }
+touch "$tmp/none"
+got=$(printf 'x\ny\n' | { read -r _; run create --name new >/dev/null; cat; })
+[ "$got" = y ] || { echo "sbx create read the caller's input"; exit 1; }
+cmp "$tmp/key.pub" "$tmp/key.got"
+echo "ok sbx ssh passes its input on, sbx create leaves it alone and sends the key"

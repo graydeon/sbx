@@ -34,7 +34,8 @@ SSHO=(-i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHo
 
 is_local() { [ -n "$LOCAL_NAME" ] && [ "$1" = "$LOCAL_NAME" ]; }
 subnet() { if is_local "$1"; then echo "$LOCAL_SUBNET"; elif [ -n "$1" ]; then echo "${NODE_SUBNET[$1]:-}"; fi; }
-pve()   { local h=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "${NODE_SSH[$h]}" "$@"; }
+pve_in() { local h=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "${NODE_SSH[$h]}" "$@"; }
+pve()   { pve_in "$@" </dev/null; }  # or it eats what was piped into sbx; pve_in is for commands that read stdin
 posint() { [[ $2 =~ ^[1-9][0-9]{0,5}$ ]] || die "$1 must be a positive integer"; }
 HOSTS="${NODES[*]}${LOCAL_NAME:+ $LOCAL_NAME}"
 
@@ -104,7 +105,7 @@ ssh_to() { # host kind ip [args...]
 	ssh "${SSHO[@]}" $(jump_of "$h") "$(user_of "$k")@$ip" "$@"
 }
 wait_ssh() {
-	local i; for i in $(seq 1 60); do ssh_to "$@" true 2>/dev/null && return 0; sleep 3; done
+	local i; for i in $(seq 1 60); do ssh_to "$@" true </dev/null 2>/dev/null && return 0; sleep 3; done
 	die "sandbox did not answer SSH after 3 minutes"
 }
 
@@ -140,7 +141,7 @@ create_pve() {
 	pve "$h" "awk '/MemAvailable/{exit !(\$2/1024 - $mem > $RESERVE_MEM)}' /proc/meminfo" || die "$h is short on RAM"
 	pve "$h" "pvesm status --storage $ROOTFS_STORAGE | awk 'NR==2{exit !(\$6/1048576 - $disk > $RESERVE_DISK)}'" ||
 		die "$h is short on disk"
-	pve "$h" "install -d /etc/sbx && cat > /etc/sbx/sbx.pub" <"$KEY.pub"
+	pve_in "$h" "install -d /etc/sbx && cat > /etc/sbx/sbx.pub" <"$KEY.pub"
 	local tags="sbx;exp-$exp"
 	if [ "$k" = lxc ]; then
 		pve "$h" "set -e; t=; for v in \$(pveam list $LXC_TMPL_STORAGE | awk 'NR>1{print \$1}'); do
