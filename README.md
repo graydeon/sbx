@@ -100,12 +100,14 @@ sandboxes that are already running, with no restart. Connections stay up.
    `ssh root@pve1 'pveam update && pveam available --section system | grep debian-13-standard.*amd64'`, then
    `ssh root@pve1 pveam download local debian-13-standard_<version>_amd64.tar.zst`
 4. Build the VM template on each node with an unused VMID outside 900-989 and a storage
-   that holds VM disks (it downloads and SHA512-checks the Debian 13 cloud image):
+   that holds VM disks (it downloads and SHA512-checks the Debian 13 cloud image).
+   `ssh root@pve1 pvesm status` lists the storages; without ZFS it is usually `local-lvm`:
    `ssh root@pve1 sh /root/sbx/make-template.sh 990 local-zfs`
 5. Write the config (the installer already copied `config.example` to `~/.config/sbx/config`;
    from a clone: `mkdir -p ~/.config/sbx && cp config.example ~/.config/sbx/config`), then
    set the nodes, their ssh targets, subnets and template IDs. If your storage is not
-   `local-zfs`, set `ROOTFS_STORAGE`. On a small host, lower `RESERVE_MEM` and `RESERVE_DISK`.
+   `local-zfs`, set `ROOTFS_STORAGE`. `create` refuses unless the sandbox's size plus
+   `RESERVE_MEM` (4096 MB) and `RESERVE_DISK` (20 GB) is free on the node; on a small host, lower them.
    sbx can run on the node itself with `NODE_SSH[pve1]=root@localhost`.
 6. Run `sbx verify`. It proves the setup on
    live sandboxes, prints a table and cleans up; see [Verify](#verify). Add your own LAN hosts to
@@ -132,7 +134,7 @@ with `-i ~/.ssh/sbx_ed25519`.
 ## LXC or VM
 
 - LXC (default): starts fastest, lightest. Unprivileged, nesting on, so Docker works.
-  It shares the host kernel.
+  It shares the host kernel. The image is minimal: install `git` and `curl` yourself.
 - `--vm`: Debian 13 cloud VM with its own kernel. Use it for code you really distrust,
   kernel modules, nested KVM, or anything that fails in LXC.
 
