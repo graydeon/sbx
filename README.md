@@ -37,7 +37,9 @@ on one throwaway Proxmox VE 9.3 node, itself a VM (nested KVM, directory storage
   network, and connections opened before it stayed up. Everything came back after a node reboot.
 - A full `sbx verify` passed with one LXC and one VM. An earlier run failed one check:
   `apt-get update` in the VM, while its first-boot upgrade still held the apt lock.
-- Not tested with the new check: a cluster, a node that also runs Docker, the Proxmox firewall
+- On 2026-12-25 `sbx verify --fast` also passed on each node of a two-node cluster, one node at a
+  time. One of them runs Docker, with containers up.
+- Not tested with the new check: sandboxes on different nodes of a cluster, the Proxmox firewall
   turned on.
 
 `nettest.sh` repeats the attacks in a simulated network, and CI runs it.
