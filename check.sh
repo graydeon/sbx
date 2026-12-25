@@ -54,3 +54,13 @@ got=$(printf 'x\ny\n' | { read -r _; run create --name new >/dev/null; cat; })
 [ "$got" = y ] || { echo "sbx create read the caller's input"; exit 1; }
 cmp "$tmp/key.pub" "$tmp/key.got"
 echo "ok sbx ssh passes its input on, sbx create leaves it alone and sends the key"
+
+# A name that does not exist ends there: one line on stderr, exit 1, and no ssh or scp with an empty host.
+rm "$tmp/none"
+printf '#!/bin/sh\necho scp ran\n' >"$tmp/bin/scp"; chmod +x "$tmp/bin/scp"
+for c in "ssh nope true" "cp nope:/x $tmp/" "ip nope" "extend nope 1" "destroy nope"; do
+	# shellcheck disable=SC2086 # split into arguments on purpose
+	got=$(run $c 2>&1 </dev/null) && rc=0 || rc=$?
+	[ "$rc" = 1 ] && [ "$got" = "sbx: no sandbox nope" ] || { echo "sbx $c: exit $rc, $got"; exit 1; }
+done
+echo "ok a name that does not exist stops ssh, cp, ip, extend and destroy"

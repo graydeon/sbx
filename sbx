@@ -87,6 +87,7 @@ inv_local() {
 }
 inv() { inv_pve; inv_local; }
 find_sbx() { inv | awk -F'\t' -v n="$1" '$1 == n || $4 == n' | head -1; }
+# Call as r=$(need NAME): inside <<<"$(need NAME)" its exit status is lost and the command goes on.
 need() { local r; r=$(find_sbx "$1"); [ -n "$r" ] || die "no sandbox $1"; echo "$r"; }
 
 free_id() {
@@ -240,19 +241,19 @@ case $cmd in
 		inv | while IFS=$'\t' read -r n h k i ip s e c m; do
 			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$h" "$k" "$i" "$ip" "$s" "$(date -d "@$e" '+%m-%d %H:%M')" "$c" "$m"
 		done;;
-	ssh) [ $# -ge 1 ] || die "sbx ssh NAME [CMD]"; IFS=$'\t' read -r _ h k _ ip _ <<<"$(need "$1")"; shift
+	ssh) [ $# -ge 1 ] || die "sbx ssh NAME [CMD]"; r=$(need "$1"); IFS=$'\t' read -r _ h k _ ip _ <<<"$r"; shift
 		ssh_to "$h" "$k" "$ip" "$@";;
 	cp) [ $# -eq 2 ] || die "sbx cp SRC DST"; a=() pfx=""
 		for x in "$1" "$2"; do
-			if [[ $x == *:* ]]; then IFS=$'\t' read -r _ h k _ ip _ <<<"$(need "${x%%:*}")"
+			if [[ $x == *:* ]]; then r=$(need "${x%%:*}"); IFS=$'\t' read -r _ h k _ ip _ <<<"$r"
 				pfx=$(jump_of "$h"); a+=("$(user_of "$k")@$ip:${x#*:}")
 			else a+=("$x"); fi
 		done
 		# shellcheck disable=SC2086
 		scp -r "${SSHO[@]}" $pfx "${a[@]}";;
-	ip) IFS=$'\t' read -r _ h _ _ ip _ <<<"$(need "${1:?NAME}")"; echo "$ip via $(hop_of "$h")";;
+	ip) r=$(need "${1:?NAME}"); IFS=$'\t' read -r _ h _ _ ip _ <<<"$r"; echo "$ip via $(hop_of "$h")";;
 	extend) [ $# -eq 2 ] || die "sbx extend NAME HOURS"; posint HOURS "$2"; [ "$2" -le "$MAX_TTL" ] || die "ttl <= $MAX_TTL"
-		IFS=$'\t' read -r n h k id _ <<<"$(need "$1")"; e=$(( $(date +%s) + $2 * 3600 ))
+		r=$(need "$1"); IFS=$'\t' read -r n h k id _ <<<"$r"; e=$(( $(date +%s) + $2 * 3600 ))
 		if is_local "$h"; then "${VIRSH[@]}" desc "sbx-$n" --config --live "sbx id=$id exp=$e" >/dev/null 2>&1 ||
 			"${VIRSH[@]}" desc "sbx-$n" --config "sbx id=$id exp=$e" >/dev/null
 		else pve "$h" "$( [ "$k" = lxc ] && echo pct || echo qm ) set $id --tags 'sbx;exp-$e'" >/dev/null; fi
