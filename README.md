@@ -12,15 +12,17 @@ reaper timer on each Proxmox node.
 
 ## Tested
 
-The isolation claim is proven, not assumed. `smoke.sh` creates one sandbox per node and
-kind, runs a positive control against every LAN target from the node, then probes the same
-targets from inside the sandbox and reads the guard drop counters before and after.
+`sbx verify` checks the isolation and expiry claims on live sandboxes; [Verify](#verify) says
+how. Last full run, 2026-12-24, on a two-node Proxmox VE 9.2 cluster with one LXC and one VM per
+node:
 
-Across 5 sandboxes that is 75 LAN probes, 0 leaks. 61 probes were blocked with a passing
-positive control; 14 had no reachable control (the nodes have no Tailscale, no IPv6, and no
-route to each other's sandbox subnets), so those count as unproven, not as passes.
+- All 16 LAN, host and sibling targets blocked, each reachable from the node on the same port.
+- All 12 RFC 1918 range probes dropped and counted by the guard. Internet and apt worked in all 4.
+- All 4 sandboxes deleted after expiry with nothing left behind: the 2 LXCs by the timer, the
+  2 VMs by the same reaper started by hand. The unexpired siblings kept running.
+- IPv6 is blocked but unproven, because the nodes have no IPv6 to compare with.
 
-The first full run of this test did find a real gap: sandboxes on the same node could reach
+The first full run of `smoke.sh` found a real gap: sandboxes on the same node could reach
 each other, because traffic between ports of the sandbox bridge is bridged and never passes
 through the `inet` hooks. One bridge rule, `bridge sbx_iso`, drops it. `smoke.sh` now fails
 if any peer is reachable.
@@ -31,12 +33,24 @@ about 3.5 minutes from a blank Proxmox install to the first sandbox.
 
 ## Requirements
 
-- Proxmox VE 9 (Debian 13), one node or a cluster, with root SSH key login from the machine
-  running sbx (`ssh root@NODE true` must work without a prompt; connect once to accept the
-  host key). Tested on Proxmox VE 9.2: a two-node cluster on ZFS, and a single node with
-  directory storage installed on plain Debian 13.
+On each Proxmox node:
+
+- Proxmox VE 9 on Debian 13, one node or a cluster. Tested on 9.2 with nftables 1.1.3: a
+  two-node cluster on ZFS, and a single node with directory storage installed on plain Debian 13.
+- Root SSH key login from the machine running sbx (`ssh root@NODE true` must work without a
+  prompt; connect once to accept the host key).
+- nftables with the `inet` and `bridge` families (Proxmox VE 9 has both). The guard is two
+  tables of its own, loaded by `sbx-guard.service`. Nothing else may flush the ruleset after
+  it: `/etc/nftables.conf` starts with `flush ruleset`, so after restarting
+  `nftables.service`, run `systemctl restart sbx-guard`.
+- The Proxmox firewall can stay off; the guard does not use it. Tested with it off. If it is
+  on, its rules apply as well, so a sandbox may get less access, not more.
+- An unused IPv4 /24 per node, and the name of the interface that carries the node's default
+  route. `install.sh` turns on `net.ipv4.ip_forward`, adds bridge `vmbrsbx`, and installs `jq`
+  if it is missing.
 - A storage for sandbox disks that allows container and VM images (content `rootdir,images`).
-- On that machine: `bash`, `jq`, `ssh`, `flock`.
+
+On the machine running sbx: `bash`, `jq`, `ssh`, `flock`.
 
 ## Setup
 
@@ -63,8 +77,8 @@ From a clone: `git clone https://github.com/graydeon/sbx && cd sbx && ./install.
    set the nodes, their ssh targets, subnets and template IDs. If your storage is not
    `local-zfs`, set `ROOTFS_STORAGE`. On a small host, lower `RESERVE_MEM` and `RESERVE_DISK`.
    sbx can run on the node itself with `NODE_SSH[pve1]=root@localhost`.
-6. Run `./smoke.sh` (with the installer: `~/.local/share/sbx/smoke.sh`). It creates one sandbox per node and kind, proves each one reaches the
-   internet but not your network, prints a table and cleans up. Add your own LAN hosts to
+6. Run `./smoke.sh` (with the installer: `~/.local/share/sbx/smoke.sh`). It proves the setup on
+   live sandboxes, prints a table and cleans up; see [Verify](#verify). Add your own LAN hosts to
    `PROBE_TARGETS` in the config so it tests them too.
 
 ## Commands
@@ -77,6 +91,7 @@ sbx cp SRC DST            # NAME:/path on the remote side
 sbx ip NAME               # "IP via JUMPHOST"
 sbx extend NAME HOURS
 sbx destroy NAME...
+sbx verify [--fast]       # prove isolation and expiry on live sandboxes
 ```
 
 `create` prints the name once SSH answers. Defaults: LXC on the first node, 2 CPU, 2048 MB,
@@ -91,19 +106,47 @@ with `-i ~/.ssh/sbx_ed25519`.
 - `--vm`: Debian 13 cloud VM with its own kernel. Use it for code you really distrust,
   kernel modules, nested KVM, or anything that fails in LXC.
 
-## What the guard does
+## Threat model
 
-Sandboxes sit on bridge `vmbrsbx`; nft tables `inet sbx_guard` and `bridge sbx_iso` on the
-node decide:
+The sandbox is assumed hostile: its user has root inside and runs anything. sbx protects your
+network and the node from it at the IP level. It does not protect the internet from it, or
+anything you put inside it.
 
-- Allowed: new outbound IPv4 connections to public addresses through the uplink, NATed to the
-  node's address, and their replies.
-- Blocked: anything to the node itself, any port, including the bridge gateway.
-- Blocked: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 (CGNAT, Tailscale),
-  169.254.0.0/16, 127.0.0.0/8, 0.0.0.0/8, 224.0.0.0/3, and all IPv6.
-- Blocked: new connections into a sandbox from anywhere but the node.
-- Blocked: sandbox to sandbox on the same node. That traffic is bridged and never routed, so
-  `bridge sbx_iso` drops every frame forwarded between two ports of `vmbrsbx`.
+Isolated, by nft tables `inet sbx_guard` and `bridge sbx_iso` on the node, for everything on
+bridge `vmbrsbx`:
+
+| From a sandbox to | Result |
+|---|---|
+| Public IPv4, through the uplink | allowed, NATed to the node's address |
+| The Proxmox node, any port, any of its addresses | dropped, except replies to connections the node opened |
+| RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 | dropped |
+| 100.64.0.0/10 (CGNAT, Tailscale), 169.254.0.0/16, 127.0.0.0/8, 0.0.0.0/8, 224.0.0.0/3 | dropped |
+| Any IPv6 | dropped |
+| Another sandbox, same node | dropped in the bridge: that traffic is never routed, so `inet` rules do not see it |
+| Another sandbox, other node | dropped: its subnet is private too |
+
+New connections into a sandbox are dropped unless the node itself opens them.
+
+The ranges are the complete generic private and special-purpose blocks, the same for everyone.
+They do not describe the author's LAN or yours, so there is nothing to edit for your
+addressing. The subnets in the examples (`10.10.0`) are placeholders.
+
+Not isolated:
+
+- LXC shares the host kernel. A kernel exploit escapes it. Use `--vm` for code you really
+  distrust; a VM still relies on KVM and QEMU.
+- Outbound internet is unrestricted and uses your public IP. Anything in a sandbox can leave,
+  and abuse is traced to you. There is no egress allowlist.
+- Your own public IP and its port forwards are reachable like any internet host.
+- A LAN on addresses outside the table (public ranges, 198.18.0.0/15 and so on) is not covered.
+- The guard fails open. If its tables are removed (`systemctl stop sbx-guard`, a ruleset
+  flush), running sandboxes lose the protection, and `sbx create` does not check for it.
+  `sbx verify` does.
+- CPU, memory and disk are capped per sandbox. Bandwidth and disk I/O are not.
+- SSH host keys are not checked (the sandboxes are new every time), so the path between the
+  node and a sandbox is trusted.
+- Anyone with root on the node, or with the sbx key and SSH access to the node, can enter every
+  sandbox.
 
 Drops are counted: `nft list table inet sbx_guard` and `nft list table bridge sbx_iso` on the
 node.
@@ -113,7 +156,38 @@ node.
 Each sandbox carries an `exp-<epoch>` tag. `sbx-reap.timer` on every node destroys expired
 sandboxes every 10 minutes. It and sbx only ever touch VMIDs in the configured range
 (900-989) that carry the `sbx` tag; every Proxmox query filters on that range first.
-`sbx extend` pushes the expiry out.
+`sbx extend` pushes the expiry out. So a sandbox can outlive its expiry by about 11 minutes, or
+longer while the node is down.
+
+There are no firewall rules per sandbox: the guard covers the whole bridge. Deleting a sandbox
+removes its config, disks, network interface and any `/etc/pve/firewall/<id>.fw`; the guard
+stays as it is. The local libvirt backend does bind its filter per VM, and libvirt drops that
+binding with the VM.
+
+## Verify
+
+`sbx verify` (the same as `smoke.sh`) creates an LXC and a VM on every node and exits 0 only if
+all of this holds:
+
+- Internet and `apt-get update` work from inside.
+- The node's gateway, the node itself, the sibling sandbox and your `PROBE_TARGETS` cannot be
+  reached. Each one is first reached from the node, on the same port. If the node cannot reach
+  it either, the result is `UNPROVEN`, not a pass, and each sandbox needs at least one proven LAN
+  target, host target and sibling.
+- Packets to an address in each RFC 1918 range raise the guard's private-range drop counter.
+- IPv6 does not work (`UNPROVEN` if the node has none).
+- An expired LXC is deleted by the timer, unaided, while its unexpired sibling keeps running. The
+  VM is then expired and the reaper started by hand. The reaper's log must name each one.
+- No config, disk, interface or firewall rule that names a deleted sandbox is left on the
+  node, and the guard's rules are the same as before the run.
+
+It takes up to 15 minutes, mostly waiting for the timer; `--fast` starts the reaper by hand
+instead. It only creates and deletes its own sandboxes, but the reaper it starts also deletes
+any other sandbox that has already expired, as the timer would.
+
+`check.sh` runs the static checks that CI runs: shellcheck, the libvirt templates against
+libvirt's own schemas, and `nft -c` on the guard. CI has no Proxmox node, so a green CI says
+nothing about isolation.
 
 ## Rules for agents
 
@@ -125,15 +199,9 @@ sandboxes every 10 minutes. It and sbx only ever touch VMIDs in the configured r
 
 ## Limits
 
-- LXC shares the host kernel. A kernel exploit escapes it. Use `--vm` for code you really
-  distrust.
-- Sandboxes have full outbound internet and share your public IP. Anything you put in one
-  can leave. Your own public IP and its port forwards are reachable like any internet host.
-- SSH host keys are not checked (the sandboxes are new every time).
-- Only RFC 1918, CGNAT, link-local, loopback and multicast IPv4 plus all IPv6 are blocked.
-  A LAN on other addresses (public ranges, 198.18.0.0/15 and so on) is not covered.
 - Several nodes must be in one cluster. Only SSH as root is supported, not API tokens.
 - Not covered: other hypervisors, desktop or VNC sandboxes, egress allowlists.
+- For what the isolation does not cover, see [Threat model](#threat-model).
 
 ## Local libvirt backend (experimental)
 
@@ -154,7 +222,7 @@ VMs get one even though they are headless.
 - `proxmox/`: node install (`install.sh`, `sbx.nft`, `sbx-reap`, `make-template.sh`).
   `install.sh` lists the undo steps.
 - `libvirt/`: the experimental local backend.
-- `smoke.sh`: end-to-end isolation check.
+- `smoke.sh`: end-to-end isolation and expiry check. `check.sh`: static checks.
 
 Also by me: [homenet](https://github.com/graydeon/homenet) · [dibs](https://github.com/graydeon/dibs) · [Mousa](https://github.com/graydeon/mousa)
 

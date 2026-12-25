@@ -1,5 +1,7 @@
 <!-- sbx sandboxes: internet only. Host and every private range are blocked,
-     except SSH replies to the host (@SUBNET@.1) so `sbx ssh` works. -->
+     except SSH replies to the host (@SUBNET@.1) so `sbx ssh` works.
+     The ranges are the generic RFC 1918, CGNAT, link-local, loopback, multicast and reserved
+     blocks, the same list as proxmox/sbx.nft. They do not describe any particular LAN. -->
 <filter name='sbx-inet-only' chain='root'>
   <rule action='accept' direction='out' priority='100'>
     <tcp dstipaddr='@SUBNET@.1' srcportstart='22' srcportend='22'/>
