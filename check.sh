@@ -39,12 +39,31 @@ case "\$*" in
 	*"cat > /etc/sbx/sbx.pub") exec cat >"$tmp/key.got";;
 	*pvesh*) cat >/dev/null; [ ! -e "$tmp/none" ] || { echo '[]'; exit; }
 		echo '[{"vmid":900,"name":"a","node":"pve1","type":"lxc","status":"running","tags":"sbx;exp-1999999999","maxcpu":1,"maxmem":1}]';;
+	*/etc/pve/nodes*) cat >/dev/null; [ ! -e "$tmp/down" ] || exit 255; [ -e "$tmp/none" ] || cat "$tmp/confs";;
 	*) cat >/dev/null;;
 esac
 EOF
 chmod +x "$tmp/bin/ssh"; echo "ssh-ed25519 test" >"$tmp/key.pub"
 cat >"$tmp/config" <<EOF
 NODES=(pve1); NODE_SSH[pve1]=root@pve1; NODE_SUBNET[pve1]=10.10.0; NODE_TEMPLATE[pve1]=990; KEY=$tmp/key
+EOF
+# What grep prints from the guests' configs. Only a and b are sandboxes: the others are not tagged sbx,
+# tagged only in a snapshot, or a template.
+cat >"$tmp/confs" <<'EOF'
+pve1/lxc/900.conf:hostname: a
+pve1/lxc/900.conf:tags: exp-1999999999;sbx
+pve1/lxc/902.conf:hostname: untagged
+pve1/lxc/902.conf:tags: sbx-other
+pve1/lxc/903.conf:hostname: snap
+pve1/lxc/903.conf:[before]
+pve1/lxc/903.conf:tags: sbx
+pve1/qemu-server/901.conf:name: b
+pve1/qemu-server/901.conf:tags: exp-1999999999;sbx
+pve1/qemu-server/901.conf:[before]
+pve1/qemu-server/901.conf:name: b-old
+pve1/qemu-server/904.conf:name: tmpl
+pve1/qemu-server/904.conf:tags: sbx
+pve1/qemu-server/904.conf:template: 1
 EOF
 run() { PATH="$tmp/bin:$PATH" HOME="$tmp" SBX_CONFIG="$tmp/config" ./sbx "$@"; }
 got=$(head -c 3000000 /dev/zero | run ssh a wc -c)
@@ -64,6 +83,24 @@ for c in "ssh nope true" "cp nope:/x $tmp/" "ip nope" "extend nope 1" "destroy n
 	[ "$rc" = 1 ] && [ "$got" = "sbx: no sandbox nope" ] || { echo "sbx $c: exit $rc, $got"; exit 1; }
 done
 echo "ok a name that does not exist stops ssh, cp, ip, extend and destroy"
+
+# The lookup reads config files: it finds a container and a VM by name or id, and nothing that is not a sandbox.
+for c in "a 10.10.0.10" "900 10.10.0.10" "b 10.10.0.11" "901 10.10.0.11"; do
+	got=$(run ip "${c% *}" 2>&1) || true
+	[ "$got" = "${c#* } via root@pve1" ] || { echo "sbx ip ${c% *}: $got"; exit 1; }
+done
+for c in untagged 902 snap 903 b-old tmpl 904; do
+	got=$(run destroy "$c" 2>&1) && rc=0 || rc=$?
+	[ "$rc" = 1 ] && [ "$got" = "sbx: no sandbox $c" ] || { echo "sbx destroy $c: exit $rc, $got"; exit 1; }
+done
+touch "$tmp/down"
+for c in "ip a" "destroy a"; do
+	# shellcheck disable=SC2086 # split into arguments on purpose
+	got=$(run $c 2>&1) && rc=0 || rc=$?
+	[ "$rc" = 1 ] && [ "$got" = "sbx: cannot read the guests from pve1" ] || { echo "sbx $c, node down: exit $rc, $got"; exit 1; }
+done
+rm "$tmp/down"
+echo "ok the lookup finds sandboxes only, and says so when the node cannot be read"
 
 # A wrong storage name must stop make-template.sh before it makes a VM.
 cat >"$tmp/bin/pvesm" <<'EOF'

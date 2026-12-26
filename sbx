@@ -86,9 +86,31 @@ inv_local() {
 	done
 }
 inv() { inv_pve; inv_local; }
-find_sbx() { inv | awk -F'\t' -v n="$1" '$1 == n || $4 == n' | head -1; }
+# The same guests without status, cpu and mem, from the cluster's config files: 0.2 s, where starting pvesh takes 3.
+# Only configs in the sandbox ID range are read. A [section] in one is a snapshot or a pending change, with keys of its own.
+names_pve() {
+	local out node kind id name
+	# grep -s: a guest destroyed meanwhile is no error, but no ssh or no /etc/pve is.
+	out=$(pve "$API_NODE" "cd /etc/pve/nodes && { grep -sHE '^(\[|hostname:|name:|tags:|template: *1)' \\
+		\$(seq -f '*/lxc/%.0f.conf' $ID_MIN $ID_MAX) \$(seq -f '*/qemu-server/%.0f.conf' $ID_MIN $ID_MAX); true; }" | awk '
+		{ split($0, f, /[\/.]/); g = f[1] "\t" (f[2] == "lxc" ? "lxc" : "vm") "\t" f[3]
+		  sub(/^[^:]*:/, ""); key = $0; sub(/:.*/, "", key); sub(/^[^:]*: */, "") }
+		old[g] { next }
+		key ~ /^\[/ { old[g] = 1; next }
+		key == "tags" { if (";" $0 ";" ~ /[;, ]sbx[;, ]/) sbx[g] = 1; next }
+		key == "template" { tmpl[g] = 1; next }
+		{ name[g] = $0 }
+		END { for (g in sbx) if (!(g in tmpl)) print g "\t" name[g] }') || die "cannot read the guests from $API_NODE"
+	while IFS=$'\t' read -r node kind id name; do
+		[ -z "$id" ] || printf '%s\t%s\t%s\t%s\t%s.%s\n' "$name" "$node" "$kind" "$id" "${NODE_SUBNET[$node]:-?}" $((id - ID_MIN + 10))
+	done <<<"$out"
+}
+find_sbx() { # name host kind id ip
+	local all; all=$(names_pve) || exit 1
+	{ [ -z "$all" ] || echo "$all"; inv_local; } | awk -F'\t' -v n="$1" '($1 == n || $4 == n) && !hit++'
+}
 # Call as r=$(need NAME): inside <<<"$(need NAME)" its exit status is lost and the command goes on.
-need() { local r; r=$(find_sbx "$1"); [ -n "$r" ] || die "no sandbox $1"; echo "$r"; }
+need() { local r; r=$(find_sbx "$1") || exit 1; [ -n "$r" ] || die "no sandbox $1"; echo "$r"; }
 
 free_id() {
 	local used; used=$( { pve_vms | jq -r '.[].vmid'; inv_local | cut -f4; } )
@@ -125,7 +147,7 @@ create() {
 	# Parallel agents: hold a lock from picking the id until the guest exists.
 	mkdir -p "$HOME/.cache"; exec 9>"$HOME/.cache/sbx.lock"; flock -w 600 9 || die "lock timeout"
 	local id; id=$(free_id); name=${name:-sbx-$id}
-	[ -z "$(find_sbx "$name")" ] || die "name $name in use"
+	local taken; taken=$(find_sbx "$name"); [ -z "$taken" ] || die "name $name in use"
 	local exp=$(( $(date +%s) + ttl * 3600 )) ip="$sub.$((id - ID_MIN + 10))" kind=lxc
 	[ "$vm" = 1 ] && kind=vm
 	if is_local "$host"; then create_local "$id" "$name" "$cpu" "$mem" "$disk" "$exp" "$ip"
