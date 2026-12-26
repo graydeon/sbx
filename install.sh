@@ -3,7 +3,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/graydeon/sbx/main/install.sh | bash
 set -euo pipefail
 
-VERSION=${VERSION:-v0.2.1}
+VERSION=${VERSION:-v0.2.2}
 BASE=${BASE:-https://raw.githubusercontent.com/graydeon/sbx/$VERSION}
 DEST=$HOME/.local/share/sbx
 
